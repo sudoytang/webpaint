@@ -1,0 +1,347 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Tiny Realtime Whiteboard</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+  <style>
+    html, body { margin:0; height:100%; }
+    #toolbar { padding:8px; display:flex; gap:8px; align-items:center; border-bottom:1px solid #ddd; }
+    #canvas { display:block; width:100vw; height:calc(100vh - 48px); touch-action: none; }
+    .swatch { width:20px; height:20px; border-radius:50%; border:1px solid #999; cursor:pointer; transition: all 0.2s ease; box-sizing:border-box; }
+    .swatch.selected { border:3px solid #007bff; box-shadow: 0 0 0 1px #fff; }
+    #colors { display:flex; gap:4px; }
+    #eraser { width:20px; height:20px; border-radius:50%; border:1px solid #999; cursor:pointer; background:#fff; display:flex; align-items:center; justify-content:center; transition: all 0.2s ease; box-sizing:border-box; }
+    #eraser.selected { border:3px solid #007bff; box-shadow: 0 0 0 1px #fff; }
+    #eraser i { font-size:10px; color:#333; }
+    .eraser-cursor { cursor: none; }
+    .eraser-cursor::after { content: ''; position: absolute; border: 2px solid #333; border-radius: 50%; pointer-events: none; z-index: 9999; }
+    #sizeValue { display:inline-block; width:40px; text-align:right; }
+  </style>
+</head>
+<body>
+  <div id="toolbar">
+    <div>Room: <span id="roomId"></span></div>
+    <div>Size: <span id="sizeValue">2</span> <input id="size" type="range" min="0.5" max="10" value="2" step="0.5" /></div>
+    <div id="colors"></div>
+    <div id="eraser"><i class="fas fa-eraser"></i></div>
+    <button id="clearGlobal">Clear</button>
+  </div>
+  <canvas id="canvas"></canvas>
+
+  <script>
+    // --- Config ---
+    const params = new URLSearchParams(location.search);
+    const room = params.get('room') || 'default';
+    document.getElementById('roomId').textContent = room;
+
+    const wsProto = location.protocol === 'https:' ? 'wss' : 'ws';
+    const wsUrl = `${wsProto}://${location.host}/?room=${encodeURIComponent(room)}`;
+    const ws = new WebSocket(wsUrl);
+    
+    // Request canvas state when connected
+    ws.addEventListener('open', () => {
+      console.log('WebSocket connected, requesting canvas state...');
+      // Delay request to ensure canvas is fully initialized
+      setTimeout(() => {
+        requestCanvasState();
+      }, 100);
+    });
+
+    // --- Canvas setup with DPR ---
+    const canvas = document.getElementById('canvas');
+    const ctx = canvas.getContext('2d');
+    function resizeCanvas() {
+      const dpr = window.devicePixelRatio || 1;
+      const w = canvas.clientWidth;
+      const h = canvas.clientHeight;
+      canvas.width = Math.floor(w * dpr);
+      canvas.height = Math.floor(h * dpr);
+      ctx.scale(dpr, dpr);
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+    }
+    window.addEventListener('resize', resizeCanvas);
+    resizeCanvas();
+
+    // --- Tool state ---
+    const palette = ['#111', '#f44336', '#ff9800', '#ffeb3b', '#4caf50', '#2196f3', '#9c27b0', '#ffffff'];
+    let color = palette[0];
+    let sizeEl = document.getElementById('size');
+    let drawing = false;
+    let last = null; // {x, y}
+    let currentSize = 2; // Default size
+    let isEraser = false; // Track if eraser mode is active
+    let eraserCursor = null; // Custom eraser cursor element
+    const colorsEl = document.getElementById('colors');
+    for (const c of palette) {
+      const el = document.createElement('div');
+      el.className = 'swatch';
+      el.style.background = c;
+      el.addEventListener('click', () => {
+        // Remove selection from all tools
+        document.querySelectorAll('.swatch, #eraser').forEach(tool => tool.classList.remove('selected'));
+        // Add selection to clicked color
+        el.classList.add('selected');
+        
+        color = c;
+        isEraser = false; // Reset eraser mode when selecting any color
+        
+        // Remove eraser cursor
+        if (eraserCursor) {
+          eraserCursor.remove();
+          eraserCursor = null;
+        }
+        canvas.classList.remove('eraser-cursor');
+        
+        updateSizeDisplay();
+      });
+      colorsEl.appendChild(el);
+    }
+    
+    // Select first color by default
+    document.querySelector('.swatch').classList.add('selected');
+    
+    document.getElementById('clearGlobal').addEventListener('click', () => {
+      // Send clear message to all clients in the room
+      const msg = { t: 'clear' };
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify(msg));
+      }
+      // Also clear local canvas
+      ctx.clearRect(0, 0, canvas.clientWidth, canvas.clientHeight);
+      // Add to local history
+      addToHistory(msg);
+    });
+    
+    document.getElementById('eraser').addEventListener('click', () => {
+      isEraser = !isEraser; // Toggle eraser mode
+      
+      // Remove selection from all tools
+      document.querySelectorAll('.swatch, #eraser').forEach(tool => tool.classList.remove('selected'));
+      
+      if (isEraser) {
+        // Add selection to eraser
+        document.getElementById('eraser').classList.add('selected');
+        createEraserCursor();
+        canvas.classList.add('eraser-cursor');
+      } else {
+        // Remove eraser cursor
+        if (eraserCursor) {
+          eraserCursor.remove();
+          eraserCursor = null;
+        }
+        canvas.classList.remove('eraser-cursor');
+      }
+      
+      updateSizeDisplay();
+    });
+    
+    // Update size display function
+    function updateSizeDisplay() {
+      const baseSize = parseFloat(sizeEl.value);
+      const actualSize = isEraser ? baseSize * 15 : baseSize; // 15x for eraser
+      sizeValueEl.textContent = actualSize.toFixed(1);
+    }
+    
+    // Create custom eraser cursor
+    function createEraserCursor() {
+      if (eraserCursor) {
+        eraserCursor.remove();
+      }
+      eraserCursor = document.createElement('div');
+      eraserCursor.style.cssText = `
+        position: fixed;
+        width: ${currentSize * 15}px;
+        height: ${currentSize * 15}px;
+        border: 2px solid #333;
+        border-radius: 50%;
+        pointer-events: none;
+        z-index: 9999;
+        left: -1000px;
+        top: -1000px;
+        transition: none;
+      `;
+      document.body.appendChild(eraserCursor);
+    }
+    
+    // Update eraser cursor position and size
+    function updateEraserCursor(e) {
+      if (!isEraser || !eraserCursor) return;
+      const size = currentSize * 15;
+      eraserCursor.style.left = (e.clientX - size / 2) + 'px';
+      eraserCursor.style.top = (e.clientY - size / 2) + 'px';
+      eraserCursor.style.width = size + 'px';
+      eraserCursor.style.height = size + 'px';
+    }
+    
+    // Show/hide eraser cursor
+    function toggleEraserCursor(show) {
+      if (eraserCursor) {
+        eraserCursor.style.display = show ? 'block' : 'none';
+      }
+    }
+    
+    // Store all drawing commands for replay
+    let drawingHistory = [];
+    
+    // Save canvas state as vector commands
+    function saveCanvasState() {
+      return drawingHistory;
+    }
+    
+    // Restore canvas state by replaying drawing commands
+    function restoreCanvasState(history) {
+      // Clear current canvas
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      
+      // Replay all drawing commands
+      if (Array.isArray(history)) {
+        for (const cmd of history) {
+          if (cmd.t === 'seg') {
+            drawSeg(cmd.a, cmd.b, cmd.col, cmd.width);
+          } else if (cmd.t === 'clear') {
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+          }
+        }
+      }
+    }
+    
+    // Add command to history
+    function addToHistory(cmd) {
+      drawingHistory.push(cmd);
+    }
+    
+    // Send canvas state to server
+    function sendCanvasState() {
+      const state = saveCanvasState();
+      const msg = { t: 'canvasHistory', data: state };
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify(msg));
+      }
+    }
+    
+    // Request canvas state from other clients
+    function requestCanvasState() {
+      const msg = { t: 'requestCanvas' };
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify(msg));
+      }
+    }
+    
+    // Update size when changed (both input and change events for real-time updates)
+    const sizeValueEl = document.getElementById('sizeValue');
+    sizeEl.addEventListener('input', () => {
+      currentSize = parseFloat(sizeEl.value);
+      updateSizeDisplay();
+    });
+    sizeEl.addEventListener('change', () => {
+      currentSize = parseFloat(sizeEl.value);
+      updateSizeDisplay();
+    });
+    
+    // Initialize size display
+    updateSizeDisplay();
+
+    // --- Pointer helpers ---
+    function getCanvasPoint(e) {
+      const r = canvas.getBoundingClientRect();
+      return { x: e.clientX - r.left, y: e.clientY - r.top };
+    }
+
+    function drawSeg(a, b, col, width) {
+      ctx.strokeStyle = col;
+      ctx.lineWidth = width;
+      ctx.beginPath();
+      ctx.moveTo(a.x, a.y);
+      ctx.lineTo(b.x, b.y);
+      ctx.stroke();
+    }
+
+    // --- Send stroke segment to others ---
+    function sendSeg(a, b, col, width) {
+      // Throttle/merge can be added in production
+      const msg = { t: 'seg', a, b, col, width };
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify(msg));
+      }
+    }
+
+    // --- Receive and render from others ---
+    ws.addEventListener('message', async (evt) => {
+      let data;
+      if (evt.data instanceof Blob) {
+        data = await evt.data.text();
+      } else {
+        data = evt.data;
+      }
+      
+      try {
+        const msg = JSON.parse(data);
+        if (msg.t === 'seg') {
+          drawSeg(msg.a, msg.b, msg.col, msg.width);
+          addToHistory(msg); // Add to local history
+        } else if (msg.t === 'clear') {
+          ctx.clearRect(0, 0, canvas.clientWidth, canvas.clientHeight);
+          addToHistory(msg); // Add to local history
+        } else if (msg.t === 'canvasHistory') {
+          restoreCanvasState(msg.data);
+        }
+      } catch (error) {
+        console.error('Failed to parse WebSocket message:', error, 'Data:', data);
+      }
+    });
+
+    // --- Pointer events (Apple Pencil friendly) ---
+    canvas.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      canvas.setPointerCapture(e.pointerId);
+      drawing = true;
+      last = getCanvasPoint(e);
+    }, { passive: false });
+
+    canvas.addEventListener('pointermove', (e) => {
+      // Update eraser cursor position
+      updateEraserCursor(e);
+      
+      if (!drawing) return;
+      e.preventDefault();
+      const p = getCanvasPoint(e);
+      const baseSize = currentSize;
+      const actualWidth = isEraser ? baseSize * 15 : baseSize; // 15x for eraser
+      const drawColor = isEraser ? '#ffffff' : color; // Use white for eraser
+      
+      // Create command for history
+      const cmd = { t: 'seg', a: last, b: p, col: drawColor, width: actualWidth };
+      
+      drawSeg(last, p, drawColor, actualWidth); // local optimistic draw
+      addToHistory(cmd); // Add to local history
+      sendSeg(last, p, drawColor, actualWidth);
+      last = p;
+    }, { passive: false });
+
+    function endDraw(e) {
+      if (!drawing) return;
+      e.preventDefault();
+      drawing = false;
+      last = null;
+    }
+    canvas.addEventListener('pointerup', endDraw, { passive: false });
+    canvas.addEventListener('pointercancel', endDraw, { passive: false });
+    canvas.addEventListener('pointerleave', endDraw, { passive: false });
+    
+    // Show/hide eraser cursor when entering/leaving canvas
+    canvas.addEventListener('mouseenter', (e) => {
+      if (isEraser) {
+        toggleEraserCursor(true);
+        updateEraserCursor(e);
+      }
+    });
+    
+    canvas.addEventListener('mouseleave', () => {
+      toggleEraserCursor(false);
+    });
+  </script>
+</body>
+</html>
